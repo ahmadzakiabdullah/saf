@@ -1,0 +1,181 @@
+###############################################################################
+# SAF – Docker Compose (Simulasi Produksi di Localhost)
+# Servis: App · Nginx · MySQL · Redis · Worker · Reverb · Gotenberg · Mailpit
+###############################################################################
+
+services:
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 1. Laravel App (PHP-FPM 8.3)
+  # ──────────────────────────────────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: saf_app
+    working_dir: /var/www
+    restart: unless-stopped
+    volumes:
+      - .:/var/www
+      - ./docker/php/local.ini:/usr/local/etc/php/conf.d/local.ini
+    environment:
+      - APP_ENV=${APP_ENV:-local}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 2. Nginx (Reverse Proxy)
+  # ──────────────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: saf_nginx
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:80"
+    volumes:
+      - .:/var/www
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - app
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 3. MySQL 8
+  # ──────────────────────────────────────────────────────────────────────────
+  mysql:
+    image: mysql:8
+    container_name: saf_mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${DB_DATABASE:-saf}
+      MYSQL_USER: ${DB_USERNAME:-saf}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}
+    ports:
+      - "${DB_PORT_HOST:-3307}:3306"
+    volumes:
+      - saf_dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD:-root}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 4. Redis (Cache + Queue Driver)
+  # ──────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: saf_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT_HOST:-6380}:6379"
+    volumes:
+      - saf_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 5. Laravel Worker (Queue via Supervisor)
+  # ──────────────────────────────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: saf_worker
+    working_dir: /var/www
+    restart: unless-stopped
+    volumes:
+      - .:/var/www
+      - ./docker/supervisor/worker.conf:/etc/supervisor/conf.d/worker.conf
+    entrypoint: ["supervisord", "-c", "/etc/supervisor/conf.d/worker.conf"]
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 6. Laravel Reverb (WebSocket Server)
+  # ──────────────────────────────────────────────────────────────────────────
+  reverb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: saf_reverb
+    working_dir: /var/www
+    restart: unless-stopped
+    volumes:
+      - .:/var/www
+    entrypoint: ["php", "artisan", "reverb:start", "--host=0.0.0.0", "--port=8080"]
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    ports:
+      - "${REVERB_PORT:-8080}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 7. Gotenberg (PDF Micro-service)
+  # ──────────────────────────────────────────────────────────────────────────
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: saf_gotenberg
+    restart: unless-stopped
+    ports:
+      - "${GOTENBERG_PORT:-3000}:3000"
+    networks:
+      - saf_network
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 8. Mailpit (SMTP + Web UI untuk Testing E-mel)
+  # ──────────────────────────────────────────────────────────────────────────
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: saf_mailpit
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_DASHBOARD_PORT:-8025}:8025"   # Web UI
+      - "${MAIL_PORT:-1025}:1025"                 # SMTP
+    networks:
+      - saf_network
+
+# ────────────────────────────────────────────────────────────────────────────
+# Volumes
+# ────────────────────────────────────────────────────────────────────────────
+volumes:
+  saf_dbdata:
+  saf_redisdata:
+
+# ────────────────────────────────────────────────────────────────────────────
+# Networks
+# ────────────────────────────────────────────────────────────────────────────
+networks:
+  saf_network:
+    driver: bridge
